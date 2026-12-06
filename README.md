@@ -22,6 +22,19 @@ Once per machine:
 
 Then in a project, run `/core:setup`. It detects the stacks from each pack's marker files (a Gradle build applying Spring Boot, a `package.json` depending on `react`, `playwright.config.*`) and shows a diff of every change before writing any. It creates `.claude/skrymer-ai.config.mjs` (the only project-specific config) and an empty `CONTEXT.md` and `docs/adr/`. It merges the marketplace, the packs and their code-intelligence plugins into `.claude/settings.json` (one write you approve, since Claude Code protects that file, and then you run the plugin installs it lists), keeps a workflow section in `CLAUDE.md` between markers, and removes a project's own Probity setup, since `core` runs Probity itself. It also renders a pre-commit hook and a CI workflow (see [Pre-commit hook and CI](#pre-commit-hook-and-ci)). In a React root on shadcn/ui, it installs shadcn's own skill from upstream through the skills CLI. An existing project config is never rewritten: setup prints the `stacks` entry to add instead. Re-running it plans nothing on a set-up repo and migrates an older one, and `/core:setup --check` reports drift without writing. Until a project has a config, each session starts with a one-line nudge to run it.
 
+### Starting a new React SPA
+
+`/core:setup` detects tooling and wires it up; it installs none of it. In an empty folder, do the steps in this order:
+
+1. **Scaffold with shadcn/ui.** `pnpm dlx shadcn@latest init --template vite` creates the Vite app and its `components.json`. Do this before setup: the `components.json` is what makes setup install shadcn's own skill, so setup run first has to be run again.
+2. **Add the test tooling.** `pnpm add -D vitest jsdom @testing-library/react @testing-library/user-event @testing-library/jest-dom`. Put the `test` block (`environment: 'jsdom'`, a setup file that imports `@testing-library/jest-dom/vitest`) in `vite.config.ts`.
+3. **Add lint and format.** `pnpm add -D eslint prettier`, with an `eslint.config.js` (flat config) and a Prettier config. The pre-commit hook runs `pnpm exec eslint` on staged files only when the config is flat. A legacy `.eslintrc` makes it run `pnpm lint` instead.
+4. **Add Stryker.** `pnpm add -D @stryker-mutator/core @stryker-mutator/vitest-runner`, with the `stryker.config.json` in [the Stryker notes](plugins/react/skills/frontend-dev/references/stryker.md).
+5. **Add the scripts.** The pack's `check` runs `pnpm lint`, `pnpm build` and `pnpm test`, so `package.json` needs all three: `"lint": "eslint ."`, `"build"` (the template provides it), and `"test": "vitest run"`. Mutation testing calls `pnpm exec stryker run` and the formatter calls `pnpm exec prettier` and `pnpm exec eslint --fix`, which need no script.
+6. **Run `/core:setup`**, then `/core:setup --check`. It should report no drift.
+
+`--check` reports only the drift setup itself can fix: config errors, files and git config it would write, and skills it would install. It does not look for Vitest, ESLint, Prettier or Stryker, nor for the three scripts. A skipped tool step shows later: a missing script fails the sign-off's `check` commands before any agent is spawned, a missing Stryker config fails the mutation gate, and a skipped `shadcn init` leaves setup with nothing to install. After running `shadcn init` late, `--check` reports `.claude/skills/shadcn/SKILL.md: setup would install the shadcn skill from shadcn/ui`, and `/core:setup` fixes it.
+
 ## Project config
 
 ```js
