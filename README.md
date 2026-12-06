@@ -24,16 +24,17 @@ Then in a project, run `/core:setup`. It detects the stacks from each pack's mar
 
 ### Starting a new React SPA
 
-`/core:setup` detects tooling and wires it up; it installs none of it. In an empty folder, do the steps in this order:
+`/core:setup` detects tooling and wires it up; it installs none of it. Do these in order, from the folder that will hold the app:
 
-1. **Scaffold with shadcn/ui.** `pnpm dlx shadcn@latest init --template vite` creates the Vite app and its `components.json`. Do this before setup: the `components.json` is what makes setup install shadcn's own skill, so setup run first has to be run again.
-2. **Add the test tooling.** `pnpm add -D vitest jsdom @testing-library/react @testing-library/user-event @testing-library/jest-dom`. Put the `test` block (`environment: 'jsdom'`, a setup file that imports `@testing-library/jest-dom/vitest`) in `vite.config.ts`.
-3. **Add lint and format.** `pnpm add -D eslint prettier`, with an `eslint.config.js` (flat config) and a Prettier config. The pre-commit hook runs `pnpm exec eslint` on staged files only when the config is flat. A legacy `.eslintrc` makes it run `pnpm lint` instead.
-4. **Add Stryker.** `pnpm add -D @stryker-mutator/core @stryker-mutator/vitest-runner`, with the `stryker.config.json` in [the Stryker notes](plugins/react/skills/frontend-dev/references/stryker.md).
-5. **Add the scripts.** The pack's `check` runs `pnpm lint`, `pnpm build` and `pnpm test`, so `package.json` needs all three: `"lint": "eslint ."`, `"build"` (the template provides it), and `"test": "vitest run"`. Mutation testing calls `pnpm exec stryker run` and the formatter calls `pnpm exec prettier` and `pnpm exec eslint --fix`, which need no script.
-6. **Run `/core:setup`**, then `/core:setup --check`. It should report no drift.
+1. **Scaffold with shadcn/ui.** `pnpm dlx shadcn@latest init --template vite --name my-app` creates `my-app/` with its own git repository and a first commit. `cd my-app` for every step below. The template brings `components.json`, a flat `eslint.config.js`, Prettier, and the `lint` (`eslint .`) and `build` (`tsc -b && vite build`) scripts. It has no `test` script, no Vitest and no Stryker. Do this before setup: the `components.json` is what makes setup install shadcn's own skill.
+2. **Add Vitest and Testing Library.** `pnpm add -D vitest jsdom @testing-library/react @testing-library/user-event @testing-library/jest-dom`. In `vite.config.ts` import `defineConfig` from `vitest/config` and add `test: { environment: 'jsdom', setupFiles: ['./src/test/setup.ts'] }`, with `import '@testing-library/jest-dom/vitest'` in `src/test/setup.ts`. Add the script `"test": "vitest run"`.
+3. **Add Stryker.** `pnpm add -D @stryker-mutator/core @stryker-mutator/vitest-runner @stryker-mutator/typescript-checker`, and a `stryker.config.json` as in [the Stryker notes](plugins/react/skills/frontend-dev/references/stryker.md) (the shadcn template's type-check config is `tsconfig.app.json`).
+4. **Run `/core:setup`**, approve its plan, then run the plugin installs it lists. It writes the project config, `CLAUDE.md`, `CONTEXT.md`, `docs/adr/`, the pre-commit hook and the CI workflow, sets `core.hooksPath`, and installs shadcn's skill. `.claude/settings.json` is written by the session, with your approval.
+5. **Run `/core:setup --check`.** It reports no drift.
 
-`--check` reports only the drift setup itself can fix: config errors, files and git config it would write, and skills it would install. It does not look for Vitest, ESLint, Prettier or Stryker, nor for the three scripts. A skipped tool step shows later: a missing script fails the sign-off's `check` commands before any agent is spawned, a missing Stryker config fails the mutation gate, and a skipped `shadcn init` leaves setup with nothing to install. After running `shadcn init` late, `--check` reports `.claude/skills/shadcn/SKILL.md: setup would install the shadcn skill from shadcn/ui`, and `/core:setup` fixes it.
+The pack's `check` runs `pnpm lint`, `pnpm build` and `pnpm test`, so all three scripts must exist. `vitest run` exits 1 when it finds no test file, so `pnpm test` (and so the sign-off check and CI) fails until the first test exists. Write it first, as the TDD gate requires, or use `vitest run --passWithNoTests` until then. The pre-commit hook runs `pnpm exec eslint` on staged files, the formatter runs `pnpm exec prettier` and `pnpm exec eslint --fix`, and mutation testing runs `pnpm exec stryker run`. None of these needs a script.
+
+`--check` reports only the drift setup can fix: config errors, files and git config it would write, and skills it would install. It does not look for Vitest, ESLint, Prettier or Stryker, or for the `test` script, so a skipped tool step gives "no drift" and shows up when `pnpm test` fails or the mutation gate runs. A skipped `shadcn init` shows up as drift later: once `components.json` exists, `--check` lists `.claude/skills/shadcn: setup would install the shadcn skill from shadcn/ui`, and `/core:setup` installs it.
 
 ## Project config
 
