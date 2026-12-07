@@ -14,8 +14,10 @@ It is the exit gate, not a substitute for red-green TDD while building. Run `/co
 first, so a long run can resume in a fresh session.
 
 **Core owns the order, the project owns the selection.** The project config's `signOff.gates`
-picks which gates run. Without it, every gate whose engine an enabled pack provides runs. The
-**fixed core** runs in every sign-off whatever is selected: the adversary, the acceptance ledger,
+picks which gates run. Without it, every gate whose engine an enabled pack provides runs.
+**Verify is the exception**: with a web stack, it runs in every sign-off whether it is listed or
+not, since a web app's acceptance criteria are walked in a browser (ADR 0016). The plan marks
+it fixed. The **fixed core** runs in every sign-off whatever is selected: the adversary, the acceptance ledger,
 the resolutions pass and the retro. A gate not selected is reported as not selected, never as
 passed.
 
@@ -29,7 +31,8 @@ and send its output exactly as printed, never retyped or added to
 Scripts do the bookkeeping, from the project root, where `<scripts>` is `<base>/../../scripts`
 and `<base>` is this skill's base directory: `sign-off.mjs` (the plan and the check),
 `brief.mjs` (each brief), `transcript.mjs` (what each agent was sent and returned),
-`red-proof.mjs` (the red that pins a fix) and `pack-lint.mjs` (the pack's bookkeeping). Never
+`red-proof.mjs` (the red that pins a fix), `pack-lint.mjs` (the pack's bookkeeping) and
+`report.mjs` (a lesson filed upstream). Never
 retype their steps as shell: scripts do the sign-off's bookkeeping, and agents and the user do
 its judging.
 
@@ -201,8 +204,13 @@ isn't done.
    one, noting the gates that ran.
 3. **Retro.** Spawn the **retro miner** (`core:retro-miner`) with every transcript report, the pack
    and the base. It proposes lessons, each with evidence and the one file it belongs in. You apply
-   them: a skill or hook edit goes on its own branch and PR, never onto the feature branch, and a
-   memory entry is written directly. "Nothing worth recording" is a result.
+   the local ones: a skill or hook edit goes on its own branch and PR, never onto the feature
+   branch, and a memory entry is written directly. "Nothing worth recording" is a result.
+   An **upstream** lesson, whose home is a skrymer-ai plugin's cached copy, is never edited there.
+   It goes to skrymer-ai as an issue, one at a time (skrymer-ai ADR 0017), the miner's draft
+   filed by the steps in [/core:report's "File it"](../report/SKILL.md#file-it): scrubbed through
+   `report.mjs draft`, shown to the user exactly as printed, and filed with `report.mjs file` only
+   on their yes. A dropped draft is not filed.
 
 ## Report
 

@@ -27,7 +27,7 @@ import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, matchesGlob, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { branchOf } from './branch.mjs'
-import { availablePacks, ignores, loadConfig, loadPack, packDir } from './config.mjs'
+import { availablePacks, denyAs, ignores, loadConfigFor, loadPack, packDir } from './config.mjs'
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const JSCPD = 'jscpd@5.4.0'
@@ -38,8 +38,7 @@ const TIMEOUT_MS = Number(process.env.SKRYMER_AI_DUPLICATION_GATE_TIMEOUT_MS) ||
 async function main() {
   const input = JSON.parse(readFileSync(0, 'utf8'))?.tool_input ?? {}
   if (typeof input.file_path !== 'string') return
-  const projectDir = process.env.CLAUDE_PROJECT_DIR
-  const { config, errors } = await loadConfig(projectDir, PLUGIN_ROOT)
+  const { dir: projectDir, config, errors } = await loadConfigFor(process.env.CLAUDE_PROJECT_DIR, input.file_path, PLUGIN_ROOT)
   if (!config && !errors) return
   const file = inside(projectDir, input.file_path)
   if (file === null) return
@@ -242,18 +241,14 @@ const isPreamble = (fragment) => !PREAMBLE.reduce((text, pattern) => text.replac
 function refusal(clones, stacks) {
   const pairs = clones.map((pair) => pair.map(({ file, start }) => `${file}:${start}`).join(' ↔ '))
   const remedies = [...new Set(stacks.map((stack) => stack.remedy))]
-  return {
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason:
-        `Refactor before the next test: ${pairs.join(', ')} duplicate each other. Remove the ` +
-        'duplication with a refactoring from https://refactoring.com/catalog/, under the green tests ' +
-        'that already cover both copies; the extracted code gets its own test once the duplication is gone. ' +
-        `${remedies.join(' ')} If the duplication is meant, wrap the side you keep in ` +
-        'jscpd:ignore-start / jscpd:ignore-end with a one-line reason.',
-    },
-  }
+  return denyAs(
+    'duplication-gate',
+    `Refactor before the next test: ${pairs.join(', ')} duplicate each other. Remove the ` +
+      'duplication with a refactoring from https://refactoring.com/catalog/, under the green tests ' +
+      'that already cover both copies; the extracted code gets its own test once the duplication is gone. ' +
+      `${remedies.join(' ')} If the duplication is meant, wrap the side you keep in ` +
+      'jscpd:ignore-start / jscpd:ignore-end with a one-line reason.'
+  )
 }
 
 /**

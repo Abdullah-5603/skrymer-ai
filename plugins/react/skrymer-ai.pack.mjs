@@ -24,8 +24,16 @@ export default {
   detect: { files: ['package.json'], contains: /"(?:dependencies|devDependencies)"\s*:\s*\{[^}]*"react"\s*:/ },
   lsp: ['typescript-lsp@claude-plugins-official'],
   toolchain: 'node',
+  // A web app has end-to-end tests (ADR 0016): web-e2e is enabled beside react, and a project with no Playwright config is drift.
+  requires: [
+    {
+      pack: 'web-e2e',
+      marker: 'playwright.config.ts',
+      todo: 'add Playwright and its config: a web app has end-to-end tests (ADR 0016), so web-e2e runs beside react. The config may sit in an e2e package beside the root instead.',
+    },
+  ],
   upstreamSkills: [{ source: 'shadcn/ui', skill: 'shadcn', when: 'components.json' }],
-  test: ['pnpm', 'exec', 'vitest', 'run', '-t', '{testPattern}'],
+  test: ['pnpm', 'exec', 'vitest', 'run', '-t', '{testPattern}', '--reporter=default', '--reporter=junit', '--outputFile.junit={report}'],
   check: [
     ['pnpm', 'lint'],
     ['pnpm', 'build'],
@@ -47,7 +55,12 @@ export default {
     testCommands: [/\bvitest\b/],
   },
   format: [
-    { files: ['**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}'], run: [prettier, ['pnpm', 'exec', 'eslint', '--fix']] },
+    {
+      files: ['**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}'],
+      run: [prettier, ['pnpm', 'exec', 'eslint', '--fix']],
+      report: true,
+      unresolved: /\b(?:import\/no-unresolved|n\/no-missing-import|import-x\/no-unresolved)\b/,
+    },
     { files: ['**/*.{json,css,md,yml,yaml}'], run: [prettier] },
   ],
   mutation: {

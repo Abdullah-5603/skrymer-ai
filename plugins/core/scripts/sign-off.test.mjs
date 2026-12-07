@@ -45,6 +45,19 @@ test('the plan lists the gates a config selects in core’s order, whatever orde
   assert.match(out, /^ {2}not selected: mutation, code-review, security, language$/m)
 })
 
+test('the plan runs verify over each web-e2e stack even when the gates leave it out, and says it is fixed', () => {
+  // Given a config with a web-e2e root whose gates leave verify out
+  const dir = project(KOTLIN_CHANGE, { signOff: `{ gates: ['simplify'] }` })
+
+  // When the plan runs
+  const { status, out } = runScript(SCRIPT, dir)
+
+  // Then verify is numbered after simplify, marked fixed for a web app, and not among the unselected
+  assert.equal(status, 0, out)
+  assert.match(out, /^ {2}2\. verify {8}web-e2e \(e2e\) — fixed: a web app's acceptance criteria are walked in a browser$/m)
+  assert.doesNotMatch(out, /not selected:.*verify/)
+})
+
 test('the plan names the fixed core, which runs whatever gates are selected', () => {
   // Given a config selecting a single gate
   const dir = project(KOTLIN_CHANGE, { signOff: `{ gates: ['simplify'] }` })
@@ -67,7 +80,7 @@ test('the plan names each engine gate’s stacks, from the enabled packs that pr
   // Then mutation runs per stack with a mutation engine, and verify per stack with a verify engine
   assert.equal(status, 0, out)
   assert.match(out, /^ {2}2\. mutation {6}kotlin-spring \(api\), react \(web\)$/m)
-  assert.match(out, /^ {2}5\. verify {8}web-e2e \(e2e\)$/m)
+  assert.match(out, /^ {2}5\. verify {8}web-e2e \(e2e\) — fixed/m)
 })
 
 test('the plan names the check each touched stack runs before any agent, and the untouched ones it skips', () => {
@@ -194,4 +207,79 @@ test('the plan turns the diagram auditor on for the docs signOff.diagrams names,
   // Then the first names the auditor and its doc, and the second says it is off
   assert.match(a, /^diagram auditor, in the judging message: docs\/ARCHITECTURE\.md$/m)
   assert.match(b, /^diagram auditor: off \(signOff\.diagrams names no doc\)$/m)
+})
+
+test('a branch that changes only files outside every root checks every stack, since they may all depend on them', () => {
+  // Given a branch that changes only the root lockfile and a shared package beside the roots
+  const dir = project({ 'pnpm-lock.yaml': 'lockfileVersion: 9\n', 'packages/shared/money.ts': 'export const cents = 100\n' })
+
+  // When the plan runs
+  const { status, out } = runScript(SCRIPT, dir)
+
+  // Then no stack is skipped, and the check is offered
+  assert.equal(status, 0, out)
+  assert.doesNotMatch(out, /SKIP/)
+  assert.match(out, /^ {2}kotlin-spring \(api\): node /m)
+  assert.match(out, /^ {2}run: node \S+sign-off\.mjs check$/m)
+})
+
+test('docs outside every root, such as an ADR or the glossary, touch no stack', () => {
+  // Given a branch that changes a web file, an ADR and CONTEXT.md
+  const dir = project({ 'web/src/utils/cart.ts': 'export const total = 1\n', 'docs/adr/0002-carts.md': '# Carts\n', 'CONTEXT.md': '# Shop\n' })
+
+  // When the plan runs
+  const { status, out } = runScript(SCRIPT, dir)
+
+  // Then only web is checked
+  assert.equal(status, 0, out)
+  assert.match(out, /^ {2}kotlin-spring \(api\): SKIP — the branch changed nothing under api$/m)
+  assert.doesNotMatch(out, /react \(web\): SKIP/)
+})
+
+test('in a project in a folder of its repo, a change to a build file at the repo’s top checks every stack', () => {
+  // Given a repo whose project sits in apps/shop, on a branch that changes only the repo's lockfile
+  const repo = gitProject(
+    {
+      'apps/shop/.claude/skrymer-ai.config.mjs': configOf(`{ stacks: { 'kotlin-spring': { roots: ['api'], check: ${JSON.stringify([checkThat('api-build')])} } } }`),
+      'apps/shop/api/build.gradle.kts': '',
+      'apps/shop/api/src/main/kotlin/acme/Order.kt': 'package acme\n',
+      'pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+    },
+    { 'pnpm-lock.yaml': "lockfileVersion: '9.0'\nimporters: {}\n" }
+  )
+
+  // When the plan runs in the project
+  const { status, out } = runScript(SCRIPT, join(repo, 'apps', 'shop'))
+
+  // Then the stack is checked
+  assert.equal(status, 0, out)
+  assert.match(out, /^ {2}kotlin-spring \(api\): node /m)
+})
+
+test('a touched web-e2e root runs the Playwright suite in the check', () => {
+  // Given a branch that changes an e2e spec under the web-e2e root
+  const dir = project({ 'e2e/cart.spec.ts': "test('cart', () => {})\n" })
+
+  // When the plan runs
+  const { status, out } = runScript(SCRIPT, dir)
+
+  // Then web-e2e's check is the Playwright suite
+  assert.equal(status, 0, out)
+  assert.match(out, /^ {2}web-e2e \(e2e\): .*\bexec\b.* playwright test$/m)
+})
+
+test('the check runs with Playwright told not to serve its report, so a failed suite ends', () => {
+  // Given a web-e2e root whose check records what Playwright would read
+  const record = ['node', '-e', "require('fs').writeFileSync('open.ran', String(process.env.PLAYWRIGHT_HTML_OPEN))"]
+  const dir = gitProject(
+    { '.claude/skrymer-ai.config.mjs': configOf(`{ stacks: { 'web-e2e': { roots: ['e2e'], check: [${JSON.stringify(record)}] } } }`), '.gitignore': '*.ran\n', 'e2e/playwright.config.ts': '' },
+    { 'e2e/cart.spec.ts': "test('cart', () => {})\n" }
+  )
+
+  // When the check runs
+  const { status, out } = runScript(SCRIPT, dir, ['check'])
+
+  // Then Playwright was told never to open its report
+  assert.equal(status, 0, out)
+  assert.equal(readFileSync(join(dir, 'e2e', 'open.ran'), 'utf8'), 'never')
 })

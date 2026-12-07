@@ -3,9 +3,10 @@
  * fragments of the packs it enables. Every hook engine reads only the merged view.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { registerHooks } from 'node:module'
-import { basename, isAbsolute, join, matchesGlob, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ENGINES } from './engines.mjs'
 import { TOOLCHAINS } from './toolchains.mjs'
@@ -43,14 +44,87 @@ export function ignores(file, ignore) {
 }
 
 /**
+ * [reason], a refusal from core's [hook], with a paragraph after it naming the hook and
+ * `/core:report`, so a refusal the user believes is wrong is reported rather than worked around.
+ * The skill is the user's to run, so the line is for Claude to pass on.
+ */
+export const withReportHint = (reason, hook) =>
+  `${reason.trimEnd()}\n\nIf this refusal from core's ${hook} is wrong, the user can run /core:report to send it to skrymer-ai as an issue.`
+
+/** A PreToolUse deny from core's [hook] for [reason], ending with the /core:report line. Every gate refuses through it. */
+export const denyAs = (hook, reason) => ({
+  hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: withReportHint(reason, hook) },
+})
+
+/**
+ * The block of the project config a context error is about: `tracker` or `domain`, which only
+ * describe the project to the session, else null. Errors name their field first, `tracker.kind:`.
+ */
+export const contextPartOf = (error) => ['tracker', 'domain'].find((part) => error.startsWith(`${part}.`)) ?? null
+
+/** The output of git with [args] in [dir], trimmed, or null when it fails. */
+function gitIn(dir, args) {
+  const run = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  return run.status === 0 ? run.stdout.trim() : null
+}
+
+/** [fn] remembering its answer for each argument, since a hook asks git about the same directories again. */
+const remembered = (fn) => {
+  const answers = new Map()
+  return (arg) => {
+    if (!answers.has(arg)) answers.set(arg, fn(arg))
+    return answers.get(arg)
+  }
+}
+
+/** `{ top, common }` for the repo holding [dir], both resolved: its work tree's top and its git common dir. Null outside a repo. */
+const repoOf = remembered((dir) => {
+  const [top, common] = gitIn(dir, ['rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir'])?.split('\n') ?? []
+  return top && common ? { top: realpathSync(top), common: realpathSync(common) } : null
+})
+
+/**
+ * The checkout of [projectDir]'s repo that holds [file]: the project itself, or the same folder in
+ * a worktree of it (one under `.claude/worktrees/` or anywhere else), found from the nearest
+ * directory of [file] that exists and spelled as [file] spells it. A file in a repo of its own,
+ * a submodule or a nested repo, or outside any repo, belongs to [projectDir], as it always has.
+ */
+export function projectFor(projectDir, file) {
+  let dir = dirname(resolve(projectDir, file))
+  while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir)
+  const project = existsSync(projectDir) ? repoOf(projectDir) : null
+  const holder = repoOf(dir)
+  if (!project || !holder || holder.top === project.top || holder.common !== project.common) return projectDir
+  // The worktree's top as [file] spells it, then the project's own folder within it.
+  let top = dir
+  while (realpathSync(top) !== holder.top && dirname(top) !== top) top = dirname(top)
+  const checkout = join(top, relative(project.top, realpathSync(projectDir)))
+  return existsSync(checkout) ? checkout : projectDir
+}
+
+/**
+ * `{ dir, config }` or `{ dir, errors }` for a hook acting on [file]: [dir] is the checkout that
+ * holds it ([projectFor]), and the config is its own, or [projectDir]'s when the checkout has
+ * none, with every root and path taken relative to the checkout. A root of the project's config
+ * that the checkout lacks, such as one an older branch doesn't have yet, is left out there rather
+ * than turning the gates off.
+ */
+export async function loadConfigFor(projectDir, file, pluginRoot) {
+  const dir = projectFor(projectDir, file)
+  const own = dir === projectDir || existsSync(join(dir, CONFIG_PATH))
+  return { dir, ...(await loadConfig(dir, pluginRoot, own ? dir : projectDir)) }
+}
+
+/**
  * `{ config }` with the merged view, `{ config: null }` when the project has no config, or
  * `{ errors }` naming each problem in words a person can act on. A bad `tracker` or `domain`
  * block only describes the project to the session, and a `signOff.diagrams` doc that doesn't
  * exist matters only to the sign-off, so each lands in `config.contextErrors` instead and leaves
  * every gate and rule in force.
  */
-export async function loadConfig(projectDir, pluginRoot) {
-  const file = join(projectDir, CONFIG_PATH)
+export async function loadConfig(projectDir, pluginRoot, configDir = projectDir) {
+  const borrowed = configDir !== projectDir
+  const file = join(configDir, CONFIG_PATH)
   if (!existsSync(file)) return { config: null }
   let project
   try {
@@ -62,7 +136,7 @@ export async function loadConfig(projectDir, pluginRoot) {
     return { errors: [`${CONFIG_PATH}: expected \`export default defineConfig({ … })\`.`] }
   }
   try {
-    return await mergeConfig(projectDir, pluginRoot, project)
+    return await mergeConfig(projectDir, pluginRoot, project, { missingRoots: borrowed })
   } catch (error) {
     // A shape no check catches must still come back as an error, so no hook goes silently off.
     return { errors: [`${CONFIG_PATH} does not load: ${reason(error)}`] }
@@ -74,9 +148,10 @@ const reason = (error) => String(error?.message ?? error)
 
 /**
  * [project], a config as its module exports it, merged over the packs it enables: `{ config }`
- * or `{ errors }`, as `loadConfig` gives them. Setup merges the config it is about to write.
+ * or `{ errors }`, as `loadConfig` gives them. With [missingRoots], a root that doesn't exist is
+ * left out rather than an error, for a checkout using another's config. Setup merges the config it is about to write.
  */
-export async function mergeConfig(projectDir, pluginRoot, project) {
+export async function mergeConfig(projectDir, pluginRoot, project, { missingRoots = false } = {}) {
   const errors = []
   const files = []
   const prompts = []
@@ -90,6 +165,7 @@ export async function mergeConfig(projectDir, pluginRoot, project) {
   const check = []
   const lint = []
   const test = []
+  const stacks = []
   for (const [pack, stack] of Object.entries(project.stacks ?? {})) {
     const roots = stack?.roots
     if (!listOf(roots, (root) => typeof root === 'string')) {
@@ -112,12 +188,15 @@ export async function mergeConfig(projectDir, pluginRoot, project) {
     const build = stack.check === undefined ? fragment.check : validCommands(stack.check, `stacks.${pack}.check`, CHECK_EXAMPLE, errors)
     const linted = stack.lint === undefined ? fragment.lint : validLint(stack.lint, `stacks.${pack}.lint`, errors)
     const one = stack.test === undefined ? fragment.test : validTest(stack.test, `stacks.${pack}.test`, errors)
+    if (stack.testReports !== undefined && !isStrings([stack.testReports])) errors.push(`stacks.${pack}.testReports: expected the folder, relative to the root, a test command writes its JUnit reports to, such as 'build/test-results/test'.`)
     const groups = stack.format === undefined ? fragment.format : validFormat(stack.format, `stacks.${pack}.format`, errors)
     for (const root of roots) {
       if (!isDirectory(join(projectDir, root))) {
+        if (missingRoots) continue
         errors.push(`stacks.${pack}.roots: "${root}" does not exist in the project.`)
         continue
       }
+      stacks.push({ pack, root: trimRoot(root) })
       const under = (globs = []) => globs.map((glob) => `${globPrefix(root)}${glob}`)
       // A pack's own commands go through its toolchain; a stack's own run as the project wrote them.
       const chain = toolchain?.at(trimRoot(root), join(projectDir, root), projectDir)
@@ -128,7 +207,10 @@ export async function mergeConfig(projectDir, pluginRoot, project) {
       tdd.push(...under(fragment.tdd?.files))
       const ignore = fragment.tdd?.ignore
       tddIgnore.push(...under(typeof ignore === 'function' ? ignore(readIn(join(projectDir, root))) : ignore))
-      if (groups?.length) format.push({ root: trimRoot(root), groups: groups.map((group) => ({ ...group, run: group.run.map((command) => ours(command, stack.format)) })) })
+      if (groups?.length) {
+        const run = (group) => ({ ...group, run: group.run.map((command) => ours(command, stack.format)) })
+        format.push({ root: trimRoot(root), tests: fragment.duplication?.tests ?? [], groups: groups.map(run) })
+      }
       if (Array.isArray(fragment.duplication?.tests)) {
         const { tests, ...rest } = fragment.duplication
         duplication.push({ ...rest, pack, root: trimRoot(root), tests: under(tests) })
@@ -143,9 +225,12 @@ export async function mergeConfig(projectDir, pluginRoot, project) {
       if (hook?.length) {
         // Only the pre-commit hook reads a root's lint, so whether it runs lint-staged is looked up then.
         const run = chain && stack.lint === undefined ? () => chain.lint(hook) : () => hook
-        lint.push({ pack, root: trimRoot(root), get run() { return run() } })
+        const isolates = () => Boolean(chain && stack.lint === undefined && chain.lintsStaged())
+        lint.push({ pack, root: trimRoot(root), get run() { return run() }, get isolates() { return isolates() } })
       }
-      if (one) test.push({ pack, root: trimRoot(root), run: ours(one, stack.test) })
+      // The folder a runner writes its JUnit reports to: the pack's for its own command, the stack's for one it names.
+      const reports = stack.test === undefined ? fragment.testReports : stack.testReports
+      if (one) test.push({ pack, root: trimRoot(root), run: ours(one, stack.test), ...(reports && { reports }) })
     }
   }
   tdd.push(...projectGlobs(project.tdd?.files, 'tdd.files', errors))
@@ -178,9 +263,19 @@ export async function mergeConfig(projectDir, pluginRoot, project) {
       if (!isDirectory(join(projectDir, context))) contextErrors.push(`domain.contexts: "${context}" does not exist in the project.`)
     }
   }
+  const report = { redact: project.report?.redact ?? [] }
+  if (project.report !== undefined && (!isObject(project.report) || Object.keys(project.report).some((field) => field !== 'redact'))) {
+    contextErrors.push("report: expected { redact }, the terms to take out of an upstream report, such as { redact: ['Globex'] }.")
+    report.redact = []
+  } else if (!listOf(report.redact, (term) => typeof term === 'string' && term.trim())) {
+    contextErrors.push("report.redact: expected a list of terms to take out of an upstream report, such as ['Globex'].")
+    report.redact = []
+  }
   const signOff = validSignOff(project.signOff, { mutation, verify }, projectDir, errors, contextErrors)
   if (errors.length) return { errors }
-  return { config: { skills: { files, prompts }, tdd: { files: tdd, ignore: tddIgnore, testCommands }, format, duplication, mutation, verify, check, lint, test, signOff, tracker, domain, contextErrors } }
+  // Two packs on one toolchain bring the same pattern; one copy of each is enough.
+  const uniqueCommands = testCommands.filter((pattern, i) => testCommands.findIndex((other) => String(other) === String(pattern)) === i)
+  return { config: { stacks, skills: { files, prompts }, tdd: { files: tdd, ignore: tddIgnore, testCommands: uniqueCommands }, format, duplication, mutation, verify, check, lint, test, signOff, tracker, domain, report, contextErrors } }
 }
 
 /** The sign-off's gates in the order core runs them. A project selects among them and cannot reorder them. */
@@ -192,6 +287,9 @@ const OPT_IN = ['security', 'language']
 /** The gates that need an engine from an enabled pack, and run once per stack root that has one. */
 const ENGINE_GATES = ['mutation', 'verify']
 
+/** The engine gates that run in every sign-off once an enabled pack provides their engine: a web app's ACs are walked in a browser (ADR 0016). */
+export const FIXED_WITH_ENGINE = ['verify']
+
 const SIGN_OFF_FIELDS = ['gates', 'docs', 'diagrams']
 
 /**
@@ -199,7 +297,8 @@ const SIGN_OFF_FIELDS = ['gates', 'docs', 'diagrams']
  * globs of the project's other living docs, which check-adrs greps for drift, and the docs whose
  * diagrams the diagram auditor checks still draw the code. With no `gates`, every gate whose
  * engine an enabled pack provides is selected, apart from the opt-in security and language gates;
- * [engines] holds the merged mutation and verify stacks. An unknown gate, or an engine gate no
+ * [engines] holds the merged mutation and verify stacks. Verify is selected whenever its engine
+ * is there, whatever `gates` lists. An unknown gate, or an engine gate no
  * enabled pack provides, is an error. A diagrams doc that doesn't exist goes to [contextErrors]:
  * only the sign-off reads it, so a renamed doc must not switch the hooks off.
  */
@@ -231,7 +330,8 @@ function validSignOff(block = {}, engines, projectDir, errors, contextErrors) {
   } else {
     for (const doc of diagrams) if (!existsSync(join(projectDir, doc))) contextErrors.push(`signOff.diagrams: "${doc}" does not exist in the project.`)
   }
-  return { gates: GATES.filter((gate) => Array.isArray(gates) && gates.includes(gate)), docs, diagrams }
+  const fixed = (gate) => FIXED_WITH_ENGINE.includes(gate) && available(gate)
+  return { gates: GATES.filter((gate) => fixed(gate) || (Array.isArray(gates) && gates.includes(gate))), docs, diagrams }
 }
 
 /** [command] if it is a list of words with one holding `{test}`, the test to run, else null with an error under [label]. */
@@ -282,7 +382,11 @@ export function readIn(dir) {
   }
 }
 
-/** [groups] if each is `{ files: [globs], run: [[words]] }`, else null with an error under [label] per bad group. */
+/**
+ * [groups] if each is `{ files: [globs], run: [[words]], report?: true, unresolved?: RegExp }`, else
+ * null with an error under [label] per bad group. With `report`, the last command's output is the
+ * lint errors it couldn't fix, and `unresolved` matches its report of an import that doesn't resolve.
+ */
 function validFormat(groups, label, errors) {
   if (!Array.isArray(groups)) {
     errors.push(`${label}: expected a list of groups, each { files: [globs], run: [commands] }.`)
@@ -294,6 +398,8 @@ function validFormat(groups, label, errors) {
     if (!group?.run?.length || !listOf(group.run, isStrings)) {
       errors.push(`${label}[${i}].run: expected a list of commands, each a list of words, such as [['prettier', '--write']].`)
     }
+    if (group?.report !== undefined && typeof group.report !== 'boolean') errors.push(`${label}[${i}].report: expected true when the last command reports the lint errors it couldn't fix.`)
+    if (group?.unresolved !== undefined && !(group.unresolved instanceof RegExp)) errors.push(`${label}[${i}].unresolved: expected a regex matching the lint's report of an import that doesn't resolve.`)
   })
   return errors.length === before ? groups : null
 }

@@ -9,6 +9,9 @@ import { tempDir } from './temp-dir.mjs'
 
 const SETUP = join(dirname(fileURLToPath(import.meta.url)), 'setup.mjs')
 
+/** The step by hand setup names for a react root in a project with no Playwright config. */
+const PLAYWRIGHT_TODO = 'add Playwright and its config: a web app has end-to-end tests (ADR 0016), so web-e2e runs beside react. The config may sit in an e2e package beside the root instead.'
+
 const SPRING_BUILD = `plugins {
     kotlin("jvm") version "2.2.0"
     id("org.springframework.boot") version "4.0.0"
@@ -296,6 +299,8 @@ test('check reports each drift without writing: a pending change, an unlisted ro
     '- CONTEXT.md: setup would create it.',
     '- docs/adr/.gitkeep: setup would create it.',
     '- app/probity.config.ts: setup would delete it.',
+    `- admin/playwright.config.ts: ${PLAYWRIGHT_TODO}`,
+    `- app/playwright.config.ts: ${PLAYWRIGHT_TODO}`,
   ])
   assert.equal(planOf(repo).changes.length, 5)
 })
@@ -439,6 +444,9 @@ test('dependencies inside the ranges a pack targets are no drift', () => {
 })
 
 const HOOK = '.githooks/pre-commit'
+
+/** [workflow] with each pinned action's commit and version replaced by `<pin>`, so a Dependabot bump of the pins changes no test. */
+const unpinned = (workflow) => workflow.replace(/@[0-9a-f]{40} # v[\d.]+/g, '@<pin>')
 const WORKFLOW = '.github/workflows/skrymer-ai.yml'
 
 /** A temp repo holding [files] in a fresh git repo, with git kept off the developer's own config. */
@@ -466,20 +474,20 @@ test('a Spring Boot repo gets a pre-commit hook that runs the root’s lint only
   // When the planner plans
   const hook = changeTo(planOf(repo), HOOK)
 
-  // Then it creates the hook, whose generated block runs detekt in api when api has staged files
+  // Then it creates the hook, whose generated block sets unstaged work aside and runs detekt in api when api has staged files
   assert.equal(hook.action, 'create')
-  assert.equal(
-    hook.after,
-    `#!/bin/sh
-# The skrymer-ai pre-commit hook: each stack root with staged files runs its lint.
-# /core:setup rewrites the lines between the skrymer-ai markers; edits outside them are kept.
-# skrymer-ai:start
-if ! git diff --cached --quiet --diff-filter=ACMR -- api; then
+  assert.ok(hook.after.startsWith('#!/bin/sh\n# The skrymer-ai pre-commit hook: each stack root with staged files runs its lint on what is staged.\n'), hook.after)
+  assert.match(hook.after, /^# skrymer-ai:start\nskrymer_aside\(\) \{$/m)
+  assert.ok(
+    hook.after.endsWith(`if ! git diff --cached --quiet --diff-filter=ACMR -- api; then
   echo 'skrymer-ai: kotlin-spring lint in api'
+  skrymer_aside
   (cd api && ./gradlew detekt) || exit 1
 fi
+skrymer_putback || exit 1
 # skrymer-ai:end
-`
+`),
+    hook.after
   )
 })
 
@@ -493,7 +501,7 @@ test('a Spring Boot repo gets a CI workflow with a job that sets up the JDK and 
   // Then it creates the workflow, with one job in api running the pack's setup steps and its check
   assert.equal(workflow.action, 'create')
   assert.equal(
-    workflow.after,
+    unpinned(workflow.after),
     `# The skrymer-ai checks: one job per stack root, running its check.
 # /core:setup rewrites the jobs between the skrymer-ai markers; edits outside them are kept.
 name: skrymer-ai
@@ -503,21 +511,32 @@ on:
     branches: [main]
   pull_request:
 
+# The token reads only; a superseded pull request run is cancelled, and every push to the branch runs.
+permissions:
+  contents: read
+
+concurrency:
+  group: "\${{ github.workflow_ref }}-\${{ github.event_name == 'pull_request' && github.ref || github.sha }}"
+  cancel-in-progress: true
+
 jobs:
   # skrymer-ai:start
   kotlin-spring-api:
     name: kotlin-spring check in api
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: api
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@<pin>
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@<pin>
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@<pin>
       - run: ./gradlew build
   # skrymer-ai:end
 `
@@ -540,7 +559,7 @@ test('a react root’s job sets up pnpm and Node from the root’s own files, an
   // Then the job reads pnpm and Node from web/, installs, and runs the stack's own check
   assert.match(
     workflow,
-    /\n {2}react-web:\n[^]*\n {6}- uses: pnpm\/action-setup@v4\n {8}with:\n {10}package_json_file: web\/package\.json\n {6}- uses: actions\/setup-node@v4\n {8}with:\n {10}node-version-file: web\/\.nvmrc\n {10}cache: pnpm\n {10}cache-dependency-path: web\/pnpm-lock\.yaml\n {6}- run: pnpm install --frozen-lockfile\n {6}- run: pnpm run ci:acme\n {2}# skrymer-ai:end\n$/
+    /\n {2}react-web:\n[^]*\n {6}- uses: pnpm\/action-setup@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}package_json_file: web\/package\.json\n {6}- uses: actions\/setup-node@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}node-version-file: web\/\.nvmrc\n {10}cache: pnpm\n {10}cache-dependency-path: web\/pnpm-lock\.yaml\n {6}- run: pnpm install --frozen-lockfile\n {6}- run: pnpm run ci:acme\n {2}# skrymer-ai:end\n$/
   )
 })
 
@@ -558,7 +577,7 @@ test('a react package inside a pnpm workspace sets pnpm up from the workspace’
   // Then pnpm/action-setup reads the pin itself, and Node caches against the workspace's lockfile
   assert.match(
     workflow,
-    /\n {6}- uses: pnpm\/action-setup@v4\n {6}- uses: actions\/setup-node@v4\n {8}with:\n {10}node-version: "lts\/\*"\n {10}cache: pnpm\n {10}cache-dependency-path: pnpm-lock\.yaml\n {6}- run: pnpm install --frozen-lockfile\n {6}- run: pnpm lint\n/
+    /\n {6}- uses: pnpm\/action-setup@[0-9a-f]{40} # v[\d.]+\n {6}- uses: actions\/setup-node@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}node-version: "lts\/\*"\n {10}cache: pnpm\n {10}cache-dependency-path: pnpm-lock\.yaml\n {6}- run: pnpm install --frozen-lockfile\n {6}- run: pnpm lint\n/
   )
 })
 
@@ -859,4 +878,319 @@ test('the plan reads the pending install, and check counts it as drift', () => {
   assert.match(stdout, /\nSkills to install:\n- shadcn from shadcn\/ui: npx -y skills@1\.10\.1 add shadcn\/ui --skill shadcn -a claude-code -y\n/)
   assert.equal(checked.status, 1)
   assert.match(checked.stdout, /^- \.claude\/skills\/shadcn: setup would install the shadcn skill from shadcn\/ui\.$/m)
+})
+
+test('a react root brings web-e2e: its settings enable the pack, and a web app without Playwright is a step by hand and drift', () => {
+  // Given a React app with no Playwright config anywhere
+  const repo = fixtureRepo({ 'web/package.json': REACT_APP })
+
+  // When it is planned and checked
+  const plan = planOf(repo)
+  const checked = runSetup(repo, 'check')
+
+  // Then web-e2e is enabled beside react, and the missing Playwright config is named by hand and as drift
+  assert.equal(JSON.parse(changeTo(plan, '.claude/settings.json').after).enabledPlugins['web-e2e@skrymer-ai'], true)
+  assert.deepEqual(plan.hand, [{ path: 'web/playwright.config.ts', todo: PLAYWRIGHT_TODO }])
+  assert.equal(checked.status, 1)
+  assert.ok(checked.stdout.split('\n').includes(`- web/playwright.config.ts: ${PLAYWRIGHT_TODO}`), checked.stdout)
+})
+
+test('a react app with Playwright, in its root or in an e2e package beside it, needs nothing by hand', () => {
+  // Given a React app with its own Playwright config, and one whose e2e specs live in a package beside it
+  const own = fixtureRepo({ 'web/package.json': REACT_APP, 'web/playwright.config.ts': 'export default {}\n' })
+  const beside = fixtureRepo({ 'web/package.json': REACT_APP, 'e2e/playwright.config.ts': 'export default {}\n' })
+
+  // When each is planned
+  const plans = [planOf(own), planOf(beside)]
+
+  // Then web-e2e has a root in each, and neither has a step by hand for Playwright
+  assert.deepEqual(plans.map((plan) => plan.stacks.find(({ pack }) => pack === 'web-e2e')?.roots), [['web'], ['e2e']])
+  assert.deepEqual(plans.map((plan) => plan.hand.filter(({ path }) => path.endsWith('playwright.config.ts'))), [[], []])
+})
+
+test('a project in a folder of its repo gets its hook and workflow where git and GitHub read them, and the hook runs', () => {
+  // Given a repo whose project sits in apps/billing, with a Spring Boot root whose lint fails
+  const config = "import { defineConfig } from 'skrymer-ai'\n\nexport default defineConfig({ stacks: { 'kotlin-spring': { roots: ['api'], lint: [['node', '-e', 'process.exit(3)']] } } })\n"
+  const repo = gitRepo({ 'apps/billing/api/build.gradle.kts': SPRING_BUILD, 'apps/billing/.claude/skrymer-ai.config.mjs': config, 'README.md': 'Mono\n' })
+  const project = join(repo, 'apps', 'billing')
+
+  // When setup plans and applies in the project, and a commit stages a file in its root
+  const plan = JSON.parse(runInGit(project, 'plan', '--json').stdout)
+  adoptInGit(project)
+  git(repo, 'add', '-A')
+  const commit = spawnSync('git', ['-c', 'user.email=dev@acme.test', '-c', 'user.name=dev', 'commit', '-qm', 'api'], { cwd: repo, encoding: 'utf8', env: { ...process.env, ...GIT_ENV } })
+
+  // Then the hook and workflow sit at the repo's top, name the root from there, and the hook stops the commit
+  assert.deepEqual(plan.changes.map(({ path }) => path).filter((path) => path.startsWith('../')), ['../../.githooks/pre-commit', '../../.github/workflows/skrymer-ai-apps__billing.yml'])
+  const hook = readFileSync(join(repo, '.githooks/pre-commit'), 'utf8')
+  assert.match(hook, /^# skrymer-ai:start apps\/billing$/m)
+  assert.match(hook, /^if ! git diff --cached --quiet --diff-filter=ACMR -- apps\/billing\/api; then$/m)
+  assert.match(hook, /^ {2}\(cd apps\/billing\/api && node -e 'process\.exit\(3\)'\) \|\| exit 1$/m)
+  const workflow = readFileSync(join(repo, '.github/workflows/skrymer-ai-apps__billing.yml'), 'utf8')
+  assert.match(workflow, /^ {8}working-directory: apps\/billing\/api$/m)
+  assert.match(workflow, /^ {2}pull_request:\n {4}paths: \["apps\/billing\/\*\*", \.github\/workflows\/skrymer-ai-apps__billing\.yml\]$/m)
+  assert.equal(git(repo, 'config', '--local', 'core.hooksPath'), '.githooks')
+  assert.notEqual(commit.status, 0, commit.stderr)
+})
+
+test('in a project in a folder of its repo, a hook or workflow left in that folder is reported', () => {
+  // Given a project in apps/billing that an older setup gave a hook and workflow inside its folder
+  const repo = gitRepo({
+    'apps/billing/api/build.gradle.kts': SPRING_BUILD,
+    'apps/billing/.githooks/pre-commit': '#!/bin/sh\n# skrymer-ai:start\n# skrymer-ai:end\n',
+    'apps/billing/.github/workflows/skrymer-ai.yml': 'name: skrymer-ai\n',
+  })
+
+  // When setup plans in the project
+  const plan = JSON.parse(runInGit(join(repo, 'apps', 'billing'), 'plan', '--json').stdout)
+
+  // Then both are named as never run, to delete
+  const hand = plan.hand.map(({ path, todo }) => `${path}: ${todo}`)
+  assert.ok(hand.some((line) => /^\.githooks\/pre-commit: git never runs a hook here/.test(line)), hand.join('\n'))
+  assert.ok(hand.some((line) => /^\.github\/workflows\/skrymer-ai\.yml: GitHub never runs a workflow here/.test(line)), hand.join('\n'))
+})
+
+test('in a project in a folder of its repo, the CI job finds the Node version and lockfile at the repo’s top', () => {
+  // Given a pnpm workspace whose lockfile, pin and .nvmrc sit at the repo's top, with a react project in apps/shop
+  const repo = gitRepo({
+    'package.json': JSON.stringify({ packageManager: 'pnpm@10.0.0' }),
+    'pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+    '.nvmrc': '22\n',
+    'apps/shop/web/package.json': JSON.stringify({ dependencies: { react: '^19.0.0' } }),
+  })
+
+  // When setup plans in the project
+  const plan = JSON.parse(runInGit(join(repo, 'apps', 'shop'), 'plan', '--json').stdout)
+
+  // Then the job's setup steps name those files from the repo's top
+  const workflow = plan.changes.find(({ path }) => path.endsWith('skrymer-ai-apps__shop.yml')).after
+  assert.match(workflow, /node-version-file: \.nvmrc/)
+  assert.match(workflow, /cache-dependency-path: pnpm-lock\.yaml/)
+  assert.match(workflow, /working-directory: apps\/shop\/web/)
+})
+
+test('a web-e2e root gets a CI job that installs the browsers, runs the Playwright suite and keeps the report when it fails', () => {
+  // Given a React app whose Playwright config sits in its root
+  const repo = gitRepo({
+    'web/package.json': JSON.stringify({ dependencies: { react: '^19.0.0' }, devDependencies: { '@playwright/test': '^1.50.0' } }),
+    'web/pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+    'web/playwright.config.ts': 'export default {}\n',
+  })
+
+  // When setup plans
+  const workflow = changeTo(JSON.parse(runInGit(repo, 'plan', '--json').stdout), WORKFLOW).after
+
+  // Then the web-e2e job installs the browsers, runs the suite, and uploads the report on failure
+  const job = workflow.slice(workflow.indexOf('  web-e2e-web:'))
+  assert.match(job, /^ {6}- run: pnpm exec playwright install --with-deps$/m)
+  assert.match(job, /^ {6}- run: pnpm exec playwright test$/m)
+  assert.match(job, /^ {6}- uses: actions\/upload-artifact@[0-9a-f]{40} # v[\d.]+\n {8}if: failure\(\)\n {8}with:\n {10}name: "playwright-report-\$\{\{ github\.job \}\}"\n {10}path: "web\/playwright-report\\nweb\/test-results"$/m)
+  assert.match(job, /^ {6}- uses: actions\/cache@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}path: "~\/\.cache\/ms-playwright"$/m)
+  assert.ok(job.indexOf('playwright install') < job.indexOf('playwright test') && job.indexOf('playwright test') < job.indexOf('upload-artifact'), job)
+})
+
+test('a web-e2e root on npm runs Playwright through npm, and one with no package.json installs where one is', () => {
+  // Given an npm React app with its Playwright config in its root, and a pnpm workspace whose e2e folder holds only a config
+  const npmRepo = gitRepo({
+    'web/package.json': JSON.stringify({ dependencies: { react: '^19.0.0' } }),
+    'web/package-lock.json': '{}\n',
+    'web/playwright.config.ts': 'export default {}\n',
+  })
+  const workspace = gitRepo({
+    'package.json': JSON.stringify({ devDependencies: { '@playwright/test': '^1.50.0' } }),
+    'pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+    'e2e/playwright.config.ts': 'export default {}\n',
+  })
+
+  // When setup plans each
+  const [npmJob, workspaceJob] = [npmRepo, workspace].map((repo) => {
+    const workflow = changeTo(JSON.parse(runInGit(repo, 'plan', '--json').stdout), WORKFLOW).after
+    return workflow.slice(workflow.indexOf('  web-e2e-'))
+  })
+
+  // Then npm runs Playwright with exec --no, and the workspace installs at its top
+  assert.match(npmJob, /^ {6}- run: npm exec --no -- playwright install --with-deps$/m)
+  assert.match(npmJob, /^ {6}- run: npm exec --no -- playwright test$/m)
+  assert.match(workspaceJob, /^ {6}- run: pnpm install --frozen-lockfile\n {8}working-directory: "\."$/m)
+})
+
+/** A react root in a git repo whose lint fails on any file it's given that says BAD, adopted with setup. */
+function lintedRepo() {
+  const config = "import { defineConfig } from 'skrymer-ai'\n\nexport default defineConfig({ stacks: { react: { roots: ['web'], lint: [['node', '../lint.mjs', '{staged}']] } } })\n"
+  const repo = gitRepo({
+    'web/package.json': JSON.stringify({ dependencies: { react: '^19.0.0' } }),
+    'web/cart.ts': 'export const cart = []\n',
+    'lint.mjs': "import { readFileSync } from 'node:fs'\nfor (const file of process.argv.slice(2)) if (readFileSync(file, 'utf8').includes('BAD')) { console.error(`lint: ${file}`); process.exit(1) }\n",
+    '.claude/skrymer-ai.config.mjs': config,
+  })
+  adoptInGit(repo)
+  git(repo, 'add', '-A')
+  git(repo, 'commit', '-qm', 'adopt', '--no-verify')
+  return repo
+}
+
+const commitIn = (repo) => spawnSync('git', ['-c', 'user.email=dev@acme.test', '-c', 'user.name=dev', 'commit', '-qm', 'cart'], { cwd: repo, encoding: 'utf8', env: { ...process.env, ...GIT_ENV } })
+
+test('the hook lints what is staged: a staged error the work tree has fixed blocks the commit, and the work is left as it was', () => {
+  // Given a staged change that says BAD, fixed in the work tree but not staged, beside an untracked file
+  const repo = lintedRepo()
+  writeFileSync(join(repo, 'web', 'cart.ts'), 'export const cart = [] // BAD\n')
+  git(repo, 'add', 'web/cart.ts')
+  writeFileSync(join(repo, 'web', 'cart.ts'), 'export const cart = [] // fixed\n')
+  writeFileSync(join(repo, 'web', 'notes.ts'), 'export const notes = 1\n')
+
+  // When it is committed
+  const commit = commitIn(repo)
+
+  // Then the commit is refused, and the staged, unstaged and untracked work are all as they were
+  assert.notEqual(commit.status, 0, commit.stdout)
+  assert.equal(git(repo, 'show', ':web/cart.ts'), 'export const cart = [] // BAD')
+  assert.equal(readFileSync(join(repo, 'web', 'cart.ts'), 'utf8'), 'export const cart = [] // fixed\n')
+  assert.equal(readFileSync(join(repo, 'web', 'notes.ts'), 'utf8'), 'export const notes = 1\n')
+})
+
+test('an unstaged error in a file whose staged content is clean does not block the commit, and stays unstaged', () => {
+  // Given a clean staged change and a BAD edit on top of it, not staged
+  const repo = lintedRepo()
+  writeFileSync(join(repo, 'web', 'cart.ts'), 'export const cart = [1]\n')
+  git(repo, 'add', 'web/cart.ts')
+  writeFileSync(join(repo, 'web', 'cart.ts'), 'export const cart = [1] // BAD\n')
+
+  // When it is committed
+  const commit = commitIn(repo)
+
+  // Then the clean content is committed and the BAD edit is still in the work tree, unstaged
+  assert.equal(commit.status, 0, commit.stderr)
+  assert.equal(git(repo, 'show', 'HEAD:web/cart.ts'), 'export const cart = [1]')
+  assert.equal(readFileSync(join(repo, 'web', 'cart.ts'), 'utf8'), 'export const cart = [1] // BAD\n')
+  assert.equal(git(repo, 'status', '--porcelain'), 'M web/cart.ts')
+})
+
+test('a merge committed beside an untracked file stays a merge, and the hook leaves no stash behind', () => {
+  // Given a merge stopped before its commit, with unstaged work and an untracked file
+  const repo = lintedRepo()
+  git(repo, 'switch', '-qc', 'feature')
+  writeFileSync(join(repo, 'web', 'cart.ts'), 'export const cart = [2]\n')
+  git(repo, 'commit', '-qam', 'feature', '--no-verify')
+  git(repo, 'switch', '-q', 'main')
+  writeFileSync(join(repo, 'web', 'other.ts'), 'export const other = 1\n')
+  git(repo, 'add', '-A')
+  git(repo, 'commit', '-qm', 'other', '--no-verify')
+  git(repo, 'merge', '-q', '--no-commit', 'feature')
+  writeFileSync(join(repo, 'web', 'other.ts'), 'export const other = 2\n')
+  writeFileSync(join(repo, 'notes.txt'), 'todo\n')
+
+  // When the merge is committed
+  const commit = commitIn(repo)
+
+  // Then it is a merge commit, the work is as it was, and no stash is left
+  assert.equal(commit.status, 0, commit.stderr)
+  assert.equal(git(repo, 'rev-list', '--parents', '-n1', 'HEAD').split(' ').length, 3)
+  assert.equal(readFileSync(join(repo, 'web', 'other.ts'), 'utf8'), 'export const other = 2\n')
+  assert.equal(readFileSync(join(repo, 'notes.txt'), 'utf8'), 'todo\n')
+  assert.equal(git(repo, 'stash', 'list'), '')
+})
+
+test('a lint that fixes and re-stages a file keeps its fix in the commit', () => {
+  // Given a root whose lint rewrites "BAD" to "ok" and stages it, with unrelated unstaged work
+  const config = "import { defineConfig } from 'skrymer-ai'\n\nexport default defineConfig({ stacks: { react: { roots: ['web'], lint: [['node', '../fix.mjs', '{staged}']] } } })\n"
+  const repo = gitRepo({
+    'web/package.json': JSON.stringify({ dependencies: { react: '^19.0.0' } }),
+    'web/cart.ts': 'export const cart = []\n',
+    'web/other.ts': 'export const other = 1\n',
+    'fix.mjs': "import { readFileSync, writeFileSync } from 'node:fs'\nimport { execFileSync } from 'node:child_process'\nfor (const file of process.argv.slice(2)) { writeFileSync(file, readFileSync(file, 'utf8').replace('BAD', 'ok')); execFileSync('git', ['add', file]) }\n",
+    '.claude/skrymer-ai.config.mjs': config,
+  })
+  adoptInGit(repo)
+  git(repo, 'add', '-A')
+  git(repo, 'commit', '-qm', 'adopt', '--no-verify')
+  writeFileSync(join(repo, 'web', 'cart.ts'), 'export const cart = [] // BAD\n')
+  git(repo, 'add', 'web/cart.ts')
+  writeFileSync(join(repo, 'web', 'other.ts'), 'export const other = 2\n')
+
+  // When it is committed
+  const commit = commitIn(repo)
+
+  // Then the fixed content is committed, and the unrelated work is still unstaged
+  assert.equal(commit.status, 0, commit.stderr)
+  assert.equal(git(repo, 'show', 'HEAD:web/cart.ts'), 'export const cart = [] // ok')
+  assert.equal(readFileSync(join(repo, 'web', 'other.ts'), 'utf8'), 'export const other = 2\n')
+})
+
+test('an intent-to-add file keeps its content, and a lint that stages a fix to a file with unstaged edits stops the commit, keeping them', () => {
+  // Given a lint that rewrites BAD to ok and stages it, a file added with intent to add, and an unstaged edit to the staged file
+  const config = "import { defineConfig } from 'skrymer-ai'\n\nexport default defineConfig({ stacks: { react: { roots: ['web'], lint: [['node', '../fix.mjs', '{staged}']] } } })\n"
+  const repo = gitRepo({
+    'web/package.json': JSON.stringify({ dependencies: { react: '^19.0.0' } }),
+    'web/cart.ts': 'export const cart = []\n',
+    'fix.mjs': "import { readFileSync, writeFileSync } from 'node:fs'\nimport { execFileSync } from 'node:child_process'\nfor (const file of process.argv.slice(2)) { writeFileSync(file, readFileSync(file, 'utf8').replace('BAD', 'ok')); execFileSync('git', ['add', file]) }\n",
+    '.claude/skrymer-ai.config.mjs': config,
+  })
+  adoptInGit(repo)
+  git(repo, 'add', '-A')
+  git(repo, 'commit', '-qm', 'adopt', '--no-verify')
+  writeFileSync(join(repo, 'web', 'notes.ts'), 'export const notes = 1\n')
+  git(repo, 'add', '-N', 'web/notes.ts')
+  writeFileSync(join(repo, 'web', 'cart.ts'), 'export const cart = [] // BAD\n')
+  git(repo, 'add', 'web/cart.ts')
+  writeFileSync(join(repo, 'web', 'cart.ts'), 'export const cart = [1] // BAD\n')
+
+  // When it is committed
+  const commit = commitIn(repo)
+
+  // Then the commit stops, naming a patch in the git dir that holds the unstaged edit, and the new file is whole
+  assert.notEqual(commit.status, 0)
+  const patch = commit.stderr.match(/They are in (\S+\.patch):/)?.[1]
+  assert.ok(patch && patch.includes('skrymer-ai/unstaged-'), commit.stderr)
+  assert.match(readFileSync(join(repo, patch), 'utf8'), /^\+export const cart = \[1\] \/\/ BAD$/m)
+  assert.equal(readFileSync(join(repo, 'web', 'notes.ts'), 'utf8'), 'export const notes = 1\n')
+})
+
+test('a root on lint-staged runs it without setting work aside first', () => {
+  // Given a React root that configures lint-staged
+  const repo = gitRepo({ 'web/package.json': JSON.stringify({ dependencies: { react: '^19.0.0' }, 'lint-staged': { '*.ts': 'eslint' } }) })
+
+  // When setup plans
+  const hook = changeTo(JSON.parse(runInGit(repo, 'plan', '--json').stdout), HOOK).after
+
+  // Then the root's block runs lint-staged with no aside
+  const block = hook.slice(hook.indexOf('if ! git diff --cached'))
+  assert.match(block, /lint-staged/)
+  assert.doesNotMatch(block, /^ {2}skrymer_aside$/m)
+})
+
+test('the generated workflow reads only, keeps no credentials, times out, cancels superseded runs and pins every action to a commit', () => {
+  // Given a repo with a Spring Boot root and a React app with Playwright
+  const repo = gitRepo({
+    'api/build.gradle.kts': SPRING_BUILD,
+    'web/package.json': JSON.stringify({ dependencies: { react: '^19.0.0' } }),
+    'web/pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+    'web/playwright.config.ts': 'export default {}\n',
+  })
+
+  // When setup plans
+  const workflow = changeTo(JSON.parse(runInGit(repo, 'plan', '--json').stdout), WORKFLOW).after
+
+  // Then the token reads only, runs time out and cancel when superseded, checkout keeps no credentials, and every action is pinned
+  assert.match(workflow, /^permissions:\n {2}contents: read$/m)
+  assert.match(workflow, /^concurrency:\n {2}group: "\$\{\{ github\.workflow_ref \}\}-\$\{\{ github\.event_name == 'pull_request' && github\.ref \|\| github\.sha \}\}"\n {2}cancel-in-progress: true$/m)
+  const jobs = workflow.slice(workflow.indexOf('jobs:')).match(/^ {2}[\w-]+:$/gm)
+  assert.equal(workflow.match(/^ {4}timeout-minutes: 30$/gm)?.length, jobs.length)
+  assert.equal(workflow.match(/^ {6}- uses: actions\/checkout@[0-9a-f]{40} # v\d+\.\d+\.\d+\n {8}with:\n {10}persist-credentials: false$/gm)?.length, jobs.length)
+  for (const [, uses] of workflow.matchAll(/^ {6}- uses: (.+)$/gm)) assert.match(uses, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/, uses)
+})
+
+test('an older skrymer-ai workflow without the token and concurrency blocks is reported', () => {
+  // Given an adopted Spring Boot repo whose workflow predates the top-level blocks
+  const repo = gitRepo({ 'api/build.gradle.kts': SPRING_BUILD })
+  adoptInGit(repo)
+  const path = join(repo, WORKFLOW)
+  writeFileSync(path, readFileSync(path, 'utf8').replace(/\n# The token reads only[^]*?\n(?=jobs:)/, '\n'))
+
+  // When setup checks it
+  const check = runInGit(repo, 'check')
+
+  // Then it names the blocks to add
+  assert.notEqual(check.status, 0)
+  assert.match(check.out, /add the top-level permissions \(contents: read\) and concurrency blocks/)
 })
